@@ -15,6 +15,12 @@ CUTOUT_PARAMS_STARS_GAS = {
     "stars": "Coordinates,Masses,Velocities,GFM_InitialMass,GFM_StellarFormationTime,GFM_Metallicity",
 }
 
+# Default black-hole fields for appending BH data to an existing sim file
+# (see append_tng_particles).
+CUTOUT_PARAMS_BHS = {
+    "bhs": "Coordinates,Velocities,BH_Mass,BH_Mdot,BH_MdotEddington,BH_Hsml,ParticleIDs",
+}
+
 # Maps the TNG API particle-type query keys to their HDF5 group names.
 PARTTYPE_GROUP = {
     "gas": "PartType0",
@@ -399,6 +405,304 @@ def make_sim_file_from_tng_data(input_hdf5, z, cosmo_h=0.6774, XH=0.76, output_h
 
     create_hdf5_file(output_hdf5, stars_init_mass, stars_form_z, stars_mass, stars_zmet, stars_coords,
                     stars_vel, gas_mass, gas_zmet, gas_sfr_inst, gas_temp, gas_coords, gas_vel, gas_mass_H)
+
+
+# Group names used in the standardized simulation file for each particle type.
+SIM_FILE_GROUP = {
+    "gas": "gas",
+    "dm": "dm",
+    "tracers": "tracer",
+    "stars": "star",
+    "bhs": "bh",
+}
+
+# Standardized names and unit conversions for common TNG fields. Each conversion is
+# a function of (data, a, h) returning physical units. Fields not listed here are
+# stored under their TNG name in TNG code units (see the 'units' attribute).
+TNG_FIELD_CONVERSIONS = {
+    "Coordinates": ("coords", lambda d, a, h: d * a / h, "kpc"),
+    "Velocities": ("vel", lambda d, a, h: d * np.sqrt(a), "km/s"),
+    "Masses": ("mass", lambda d, a, h: d * 1e+10 / h, "Msun"),
+    "GFM_InitialMass": ("init_mass", lambda d, a, h: d * 1e+10 / h, "Msun"),
+    "GFM_Metallicity": ("zmet", lambda d, a, h: d, "mass fraction"),
+    "StarFormationRate": ("sfr_inst", lambda d, a, h: d, "Msun/yr"),
+    "GFM_StellarFormationTime": ("form_z", lambda d, a, h: (1.0 / d) - 1.0, "redshift"),
+    "Density": ("density", lambda d, a, h: d * 1e+10 * h * h / (a ** 3), "Msun/kpc^3"),
+    "SubfindHsml": ("hsml", lambda d, a, h: d * a / h, "kpc"),
+    "StellarHsml": ("hsml", lambda d, a, h: d * a / h, "kpc"),
+    "BH_Mass": ("bh_mass", lambda d, a, h: d * 1e+10 / h, "Msun"),
+    "BH_Mdot": ("bh_mdot", lambda d, a, h: d * (1e+10 / h) / (0.978 / h), "Msun/Gyr"),
+    "BH_MdotEddington": ("bh_mdot_edd", lambda d, a, h: d * (1e+10 / h) / (0.978 / h), "Msun/Gyr"),
+    "BH_Hsml": ("bh_hsml", lambda d, a, h: d * a / h, "kpc"),
+    "ParticleIDs": ("ids", lambda d, a, h: d, ""),
+}
+
+def _normalize_params(params):
+    """Returns {ptype: [field, ...] or 'all'} from a TNG API-style params dict."""
+    out = {}
+    for ptype, fields in params.items():
+        if ptype not in PARTTYPE_GROUP:
+            raise ValueError(f"Unknown particle type '{ptype}'. Use one of {list(PARTTYPE_GROUP)}.")
+        if isinstance(fields, str):
+            out[ptype] = 'all' if fields.strip() == 'all' else [x.strip() for x in fields.split(',') if x.strip()]
+        else:
+            out[ptype] = list(fields)
+    return out
+
+def _missing_cutout_params(cutout_file, params):
+    """
+    Compares `params` against the datasets already in `cutout_file` and returns an
+    API-style params dict with only the fields that still need to be downloaded.
+    """
+    import h5py
+
+    params = _normalize_params(params)
+    missing = {}
+    exists = os.path.exists(cutout_file)
+    with (h5py.File(cutout_file, 'r') if exists else _NullContext()) as f:
+        for ptype, fields in params.items():
+            group_name = PARTTYPE_GROUP[ptype]
+            have = set(f[group_name].keys()) if (f is not None and group_name in f) else set()
+            if fields == 'all':
+                # The full list of fields is only known to the server.
+                missing[ptype] = 'all'
+                continue
+            need = [x for x in fields if x not in have]
+            if need:
+                missing[ptype] = ",".join(need)
+    return missing
+
+class _NullContext:
+    def __enter__(self):
+        return None
+    def __exit__(self, *args):
+        return False
+
+def _add_datasets_to_cutout(new_file, cutout_file):
+    """
+    Copies the PartTypeN datasets of `new_file` that are not yet in `cutout_file`
+    into it. Particle counts of a type already present must agree, since the TNG
+    API returns the particles of a given cutout in a fixed order.
+    """
+    import h5py
+
+    added = {}
+    with h5py.File(new_file, 'r') as fin, h5py.File(cutout_file, 'a') as fout:
+        for group_name in fin:
+            if not group_name.startswith('PartType'):
+                if group_name not in fout:
+                    fin.copy(fin[group_name], fout, name=group_name)
+                continue
+            gin = fin[group_name]
+            if group_name in fout:
+                gout = fout[group_name]
+                ref = next((k for k in gout if isinstance(gout[k], h5py.Dataset)), None)
+                if ref is not None:
+                    n_old = gout[ref].shape[0]
+                    for key in gin:
+                        if gin[key].shape[0] != n_old:
+                            raise ValueError(f"{group_name}/{key} has {gin[key].shape[0]} particles but "
+                                             f"{cutout_file} has {n_old}; refusing to mix cutouts.")
+            else:
+                gout = fout.create_group(group_name)
+            for key in gin:
+                if key not in gout:
+                    gin.copy(gin[key], gout, name=key)
+                    added.setdefault(group_name, []).append(key)
+    return added
+
+def append_particles_to_cutout(cutout_file, snap_number, subhalo_id, params, api_key="api-key",
+                               sim='TNG50-1', halo='subhalo'):
+    """
+    Adds particle fields/types to an existing TNG cutout file, downloading only the
+    fields that are not in it yet (one request per particle type).
+
+    Args:
+        cutout_file (str): Path to the cutout HDF5 file. Created if it does not exist.
+        snap_number (int): The snapshot number.
+        subhalo_id (int): The ID of the target subhalo.
+        params (dict): Particle-type -> comma-separated fields (or 'all'),
+                       e.g., {'gas': 'Density,NeutralHydrogenAbundance', 'dm': 'Coordinates'}.
+        api_key (str): Your TNG API key.
+        sim (str): The name of the TNG simulation.
+        halo (str): 'subhalo' or 'parent_halo', matching how `cutout_file` was made.
+
+    Returns:
+        dict: PartTypeN group -> list of fields that were added.
+    """
+    missing = _missing_cutout_params(cutout_file, params)
+    if not missing:
+        print(f"All requested fields are already in {cutout_file}; nothing to download.")
+        return {}
+
+    snap_number, subhalo_id = int(snap_number), int(subhalo_id)
+    url = f"{baseUrl_tng}{sim}/snapshots/{snap_number}/subhalos/{subhalo_id}/"
+    sub = get(url, api_key=api_key)
+    cutout_url = sub['cutouts'][halo]
+
+    out_dir = os.path.dirname(cutout_file) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    added = {}
+    for ptype, fields in missing.items():
+        print(f"Fetching {ptype} fields [{fields}] for {snap_number}_{subhalo_id}...")
+        tmp = get(cutout_url, params={ptype: fields}, api_key=api_key, out_dir=out_dir,
+                  filename=f"_append_{ptype}_{snap_number}_{subhalo_id}_{os.getpid()}.hdf5")
+        try:
+            group_name = PARTTYPE_GROUP[ptype]
+            import h5py
+            with h5py.File(tmp, 'r') as ft:
+                if group_name not in ft:
+                    print(f"Note: no {group_name} ({ptype}) data found for this subhalo.")
+            for g, keys in _add_datasets_to_cutout(tmp, cutout_file).items():
+                added.setdefault(g, []).extend(keys)
+        finally:
+            if tmp and os.path.exists(tmp):
+                os.remove(tmp)
+    return added
+
+def append_particles_to_sim_file(input_hdf5, z, sim_file, params, cosmo_h=0.6774, field_names=None,
+                                 overwrite=False):
+    """
+    Appends particle fields/types from a TNG cutout to an existing standardized
+    simulation file (made by `make_sim_file_from_tng_data`), without rebuilding it.
+
+    Common fields are renamed and converted to physical units following
+    TNG_FIELD_CONVERSIONS (e.g., 'Coordinates' -> 'coords' in kpc). Other fields are
+    stored under their TNG name in TNG code units; the 'units' attribute of each new
+    dataset records which. Star fields use the same selection as the standardized
+    file (GFM_StellarFormationTime > 0, i.e. wind particles excluded). New particle
+    types (e.g., 'dm', 'bhs') get their own group ('dm', 'bh', ...).
+
+    Args:
+        input_hdf5 (str): Path to the TNG cutout file holding the fields.
+        z (float): The redshift of the snapshot.
+        sim_file (str): Path to the existing standardized simulation file.
+        params (dict): Particle-type -> comma-separated fields (or 'all') to append.
+        cosmo_h (float): The dimensionless Hubble parameter 'h'.
+        field_names (dict, optional): {(ptype, TNG field): name} to override the
+                                      dataset name used in `sim_file`.
+        overwrite (bool): Replace datasets that already exist in `sim_file`.
+
+    Returns:
+        dict: sim-file group -> list of datasets that were written.
+    """
+    import h5py
+
+    params = _normalize_params(params)
+    field_names = field_names or {}
+    snap_a = 1.0 / (1.0 + z)
+    written = {}
+
+    with h5py.File(input_hdf5, 'r') as fin, h5py.File(sim_file, 'a') as fout:
+        for ptype, fields in params.items():
+            part_group = PARTTYPE_GROUP[ptype]
+            sim_group = SIM_FILE_GROUP[ptype]
+            gin = fin[part_group] if part_group in fin else None
+            if fields == 'all':
+                fields = list(gin.keys()) if gin is not None else []
+
+            idx = None
+            if ptype == 'stars' and gin is not None:
+                if 'GFM_StellarFormationTime' not in gin:
+                    raise KeyError(f"{input_hdf5} lacks PartType4/GFM_StellarFormationTime, which is "
+                                   "needed to select the same star particles as in the sim file.")
+                idx = np.where(gin['GFM_StellarFormationTime'][:] > 0)[0]
+
+            gout = fout.require_group(sim_group)
+            for field in fields:
+                dm_mass = (ptype == 'dm' and field == 'Masses' and 'Header' in fin
+                           and 'MassTable' in fin['Header'].attrs)
+                if gin is not None and field not in gin and not dm_mass:
+                    raise KeyError(f"{part_group}/{field} is not in {input_hdf5}. "
+                                   "Fetch it first with append_particles_to_cutout.")
+                conv = TNG_FIELD_CONVERSIONS.get(field)
+                name = field_names.get((ptype, field), conv[0] if conv else field)
+
+                if gin is None:
+                    # Particle type absent from the subhalo: same placeholder as make_sim_file_from_tng_data.
+                    data = np.zeros((1, 3)) if field in ('Coordinates', 'Velocities') else np.zeros(1)
+                    units = ""
+                    print(f"Note: no {part_group} ({ptype}) in {input_hdf5}; writing placeholder {sim_group}/{name}.")
+                else:
+                    if field == 'Masses' and ptype == 'dm' and field not in gin:
+                        # DM particles share one mass, stored in the header's MassTable.
+                        n = next(gin[k].shape[0] for k in gin)
+                        data = np.full(n, fin['Header'].attrs['MassTable'][1])
+                    else:
+                        data = gin[field][:]
+                    if idx is not None:
+                        data = data[idx]
+                    if conv:
+                        data, units = conv[1](data, snap_a, cosmo_h), conv[2]
+                    else:
+                        units = "TNG code units"
+
+                    ref = next((k for k in gout if isinstance(gout[k], h5py.Dataset) and k != name), None)
+                    if ref is not None and gout[ref].shape[0] > 1 and gout[ref].shape[0] != data.shape[0]:
+                        raise ValueError(f"{sim_group}/{name} would have {data.shape[0]} particles but "
+                                         f"{sim_group}/{ref} in {sim_file} has {gout[ref].shape[0]}.")
+
+                if name in gout:
+                    if not overwrite:
+                        print(f"Skipping {sim_group}/{name}: already in {sim_file} (use overwrite=True).")
+                        continue
+                    del gout[name]
+                ds = gout.create_dataset(name, data=data, compression="gzip")
+                ds.attrs['units'] = units
+                ds.attrs['tng_field'] = field
+                written.setdefault(sim_group, []).append(name)
+
+    print(f"Appended to '{sim_file}': {written}")
+    return written
+
+def append_tng_particles(sim_file, snap_number, subhalo_id, z, params=CUTOUT_PARAMS_BHS, api_key="api-key",
+                         cutout_file=None, sim='TNG50-1', halo='subhalo', cosmo_h=0.6774,
+                         field_names=None, overwrite=False):
+    """
+    Adds new particle fields/types to an existing standardized simulation file.
+
+    Only the requested fields are downloaded (not the full cutout), e.g. to add
+    black holes to sim files that were made with stars and gas only. If
+    `cutout_file` is given, fields already in it are not downloaded again and the
+    new ones are added to it; otherwise the download goes to a temporary file that
+    is removed afterwards.
+
+    Args:
+        sim_file (str): Existing standardized simulation file.
+        snap_number (int), subhalo_id (int): Identify the subhalo.
+        z (float): The redshift of the snapshot.
+        params (dict): Particle-type -> comma-separated fields (or 'all') to add,
+                       e.g., {'bhs': 'Coordinates,BH_Mass'} or {'gas': 'Density'}.
+                       Defaults to CUTOUT_PARAMS_BHS.
+        api_key (str): Your TNG API key.
+        cutout_file (str, optional): A local cutout to reuse and extend.
+        sim (str), halo (str): As in `append_particles_to_cutout`.
+        cosmo_h, field_names, overwrite: As in `append_particles_to_sim_file`.
+
+    Returns:
+        dict: sim-file group -> list of datasets that were written.
+    """
+    fetch = dict(_normalize_params(params))
+    # Star fields need the formation time to apply the same selection as the sim file.
+    if 'stars' in fetch and fetch['stars'] != 'all' and 'GFM_StellarFormationTime' not in fetch['stars']:
+        fetch['stars'] = fetch['stars'] + ['GFM_StellarFormationTime']
+    # DM particles have no 'Masses' field; their mass comes from the header's MassTable.
+    if 'dm' in fetch and fetch['dm'] != 'all':
+        fetch['dm'] = [x for x in fetch['dm'] if x != 'Masses'] or ['Coordinates']
+    fetch = {k: (v if v == 'all' else ",".join(v)) for k, v in fetch.items()}
+
+    keep = cutout_file is not None
+    if not keep:
+        cutout_file = os.path.join(os.path.dirname(sim_file) or ".",
+                                   f"_append_cutout_{int(snap_number)}_{int(subhalo_id)}_{os.getpid()}.hdf5")
+    try:
+        append_particles_to_cutout(cutout_file, snap_number, subhalo_id, fetch, api_key=api_key,
+                                   sim=sim, halo=halo)
+        return append_particles_to_sim_file(cutout_file, z, sim_file, params, cosmo_h=cosmo_h,
+                                            field_names=field_names, overwrite=overwrite)
+    finally:
+        if not keep and os.path.exists(cutout_file):
+            os.remove(cutout_file)
 
 
 
