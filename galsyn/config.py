@@ -1,13 +1,5 @@
 COSMO = "Planck18"
-IMF_TYPE = 1
-IMF_UPPER_LIMIT = 120.0
-IMF_LOWER_LIMIT = 0.08
-IMF1 = 1.3
-IMF2 = 2.3
-IMF3 = 2.3
-VDMC = 0.08
-MDAVE = 0.5
-IGM_TYPE = 0
+IGM_TYPE = 1        # IGM absorption: 0 = Madau+95, 1 = Inoue+14 (default)
 LOG_XI_ION = 25.39
 EPSILON = 0.3
 DUST_INDEX = 0.0
