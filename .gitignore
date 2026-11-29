@@ -1,5 +1,6 @@
 docs/_build/
 *.hdf5
+!galsyn/data/*.hdf5
 build/
 *.egg-info/
 __pycache__/
