@@ -811,7 +811,15 @@ def get_2d_density_projection_no_los_binning(star_coords, particle_masses, pixel
     max_allowed_dim = 3000.0  # kpc
     
     # loop to prune outliers until the bounding box fits
+    # fail fast. A subhalo that straddles the periodic box edge has a large fraction of its particles far away; removing
+    # them one by one takes hours and would image only part of the galaxy. Stop after max_pruned removals with an error pointing to the cause.
+    n_pruned, max_pruned = 0, max(100, int(0.001 * len(projected_star_2d_coords)))
     while dim_x > max_allowed_dim or dim_y > max_allowed_dim:
+        if n_pruned >= max_pruned:
+            raise ValueError('get_2d_density_projection_no_los_binning: the star particles span %.0f x %.0f kpc even after removing %d outliers; the '
+                             'galaxy probably straddles the periodic box edge of the simulation. Unwrap the coordinates (e.g. simutils_tng.unwrap_periodic, '
+                             'or make_sim_file_from_tng_data with box_size/sim) and rerun.' % (dim_x, dim_y, n_pruned))
+        n_pruned += 1
         # Calculate the center of the current distribution
         center_x = (min_x_full + max_x_full) / 2.0
         center_y = (min_y_full + max_y_full) / 2.0
@@ -873,6 +881,14 @@ def get_2d_density_projection_no_los_binning(star_coords, particle_masses, pixel
     most_massive_pixel_x_coord_global = min_x_full + (most_massive_pixel_x_idx_global + 0.5) * pixel_size
     most_massive_pixel_y_coord_global = min_y_full + (most_massive_pixel_y_idx_global + 0.5) * pixel_size
 
+
+    # --- calibration (not in the public code): optionally record / override the grid centre so that runs with different
+    # working-pixel sizes share exactly the same field of view (the default centres the grid on the most massive working pixel, which moves with the pixel size)
+    import os as _os
+    if _os.environ.get('GALSYN_CENTER_OUT'):
+        with open(_os.environ['GALSYN_CENTER_OUT'], 'w') as _f: _f.write('%r %r\n' % (float(most_massive_pixel_x_coord_global), float(most_massive_pixel_y_coord_global)))
+    if _os.environ.get('GALSYN_GRID_CENTER'):
+        most_massive_pixel_x_coord_global, most_massive_pixel_y_coord_global = [float(v) for v in _os.environ['GALSYN_GRID_CENTER'].split(',')]
 
     # Define the cutout grid's extent and dimensions based on most massive STAR pixel
     num_pixels_x_cutout = int(np.ceil(output_dimension[0] / pixel_size))
@@ -972,7 +988,8 @@ def doppler_shift_spectrum(wave_rest, flux_rest, vel_los_km_s):
     return wave_shifted, flux_shifted
 
 def create_hdf5_file(filename, stars_init_mass, stars_form_z, stars_mass, stars_zmet, stars_coords,
-    stars_vel, gas_mass, gas_zmet, gas_sfr_inst, gas_temp, gas_coords, gas_vel, gas_mass_H):
+    stars_vel, gas_mass, gas_zmet, gas_sfr_inst, gas_temp, gas_coords, gas_vel, gas_mass_H,
+    bh=None, bh_attrs=None):
     """
     Creates an HDF5 file with stellar and gas particle properties.
 
@@ -991,6 +1008,11 @@ def create_hdf5_file(filename, stars_init_mass, stars_form_z, stars_mass, stars_
         gas_coords (np.ndarray): (N,3) array of gas coordinates in units of kpc.
         gas_vel (np.ndarray): (N,3) array of gas peculiar velocities in units of km/s.
         gas_mass_H (np.ndarray): hyrogen mass in unit of solar mass.
+        bh (dict, optional): Black hole particle arrays in physical units: 'mass' [Msun],
+                             'mdot' and 'mdot_edd' [Msun/yr], 'coords' [kpc], 'vel' [km/s],
+                             'hsml' [kpc], plus any optional extras. Written to a 'bh' group.
+        bh_attrs (dict, optional): Attributes of the 'bh' group, e.g. the simulation's
+                                   'radiative_efficiency' and 'source_sim'.
     """
 
     import h5py
@@ -1018,6 +1040,59 @@ def create_hdf5_file(filename, stars_init_mass, stars_form_z, stars_mass, stars_
         gas_group.create_dataset('vel', data=gas_vel, compression="gzip")
         gas_group.create_dataset('mass_H', data=gas_mass_H, compression="gzip")
 
+        # Create the 'bh' group (only when black hole particles are given)
+        if bh is not None:
+            bh_group = f.create_group('bh')
+            for key, val in bh.items():
+                bh_group.create_dataset(key, data=val, compression="gzip")
+            for key, val in (bh_attrs or {}).items():
+                bh_group.attrs[key] = val
+
         print(f"HDF5 file '{filename}' created successfully.")
     
     
+
+# ---------------------------------------------------------------------------------------------------------------------
+# band fluxes as one matrix-vector product per pixel.
+# filtering() is linear in the spectrum: it interpolates the spectrum linearly onto a 10000-point grid spanning the overlap of
+# the spectrum and the filter, multiplies by the (linearly interpolated) transmission and lambda, and integrates with the
+# trapezoid rule, divided by the same integral of T lambda. filter_weight_vector() returns the weights w_j on the spectrum's own
+# wavelength grid such that filtering(wave, f, wf, tf) == w @ f for every f (same quadrature, only the summation order differs).
+# ---------------------------------------------------------------------------------------------------------------------
+def filter_weight_vector(wave_spec, wave_filter, trans_filter, n_common=10000):
+    from scipy.interpolate import interp1d
+    wave_spec = np.asarray(wave_spec, dtype=float)
+    wave_min = max(np.min(wave_spec), np.min(wave_filter))
+    wave_max = min(np.max(wave_spec), np.max(wave_filter))
+    wc = np.linspace(wave_min, wave_max, n_common)
+    T = interp1d(wave_filter, trans_filter, kind='linear', bounds_error=False, fill_value=0.0)(wc)
+    q = np.zeros(n_common); dx = np.diff(wc)                # trapezoid weights of np.trapezoid(y, wc)
+    q[:-1] += 0.5 * dx; q[1:] += 0.5 * dx
+    den = float(np.trapezoid(T * wc, wc))
+    w = np.zeros(wave_spec.size)
+    if den == 0.0:
+        return w                                            # filtering() returns 0 for a filter without transmission
+    inside = (wc >= wave_spec[0]) & (wc <= wave_spec[-1])   # interp1d fill_value=0 outside the spectrum
+    idx = np.clip(np.searchsorted(wave_spec, wc), 1, wave_spec.size - 1)
+    lo, hi = idx - 1, idx
+    t = (wc - wave_spec[lo]) / (wave_spec[hi] - wave_spec[lo])
+    a = np.where(inside, q * T * wc, 0.0)
+    w += np.bincount(lo, weights=a * (1.0 - t), minlength=wave_spec.size)
+    w += np.bincount(hi, weights=a * t, minlength=wave_spec.size)
+    return w / den
+
+
+def filter_weight_matrix(wave_spec, filters, filter_transmission):
+    """(n_filters, n_wave) matrix of filter_weight_vector for the filters (names) in filter_transmission ({name: {'wave', 'trans'}})."""
+    return np.vstack([filter_weight_vector(wave_spec, filter_transmission[f]['wave'], filter_transmission[f]['trans']) for f in filters])
+
+
+def redshift_flux_fast(L_lambda_rest, z, D_L_cm, L_sun_erg):
+    """cosmo_redshifting() with the luminosity distance computed once by the caller: same operations, same order -> identical values."""
+    L = np.clip(np.asarray(L_lambda_rest), 0.0, 1e300 / L_sun_erg)
+    with np.errstate(over='ignore'):
+        L = L * L_sun_erg
+    L[np.isinf(L)] = 0.0
+    F = (L / (4 * np.pi * D_L_cm**2)) / (1 + z)
+    F[~np.isfinite(F)] = 0.0
+    return F

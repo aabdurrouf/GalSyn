@@ -6,13 +6,24 @@ from tqdm.auto import tqdm
 from joblib import Parallel, delayed
 from tqdm_joblib import tqdm_joblib
 import multiprocessing
-from scipy.interpolate import interp1d
+from scipy.integrate import cumulative_trapezoid
 
 # Constants
 L_SUN_ERG_S = 3.828e33
 BAGPIPES_Z_SUN = 0.02
 
 _ssp_worker_bagpipes_instance = None
+
+def _rebin_flux_conserving(wave, spec, target_wave):
+    """
+    Rebins spec(wave) onto the bins centred on target_wave, conserving the integrated flux. Bagpipes puts each emission line in
+    one narrow bin of its own wavelength grid, so a linear interpolation onto a coarser grid loses up to half of the line flux or more, depending on where the line falls.
+    """
+    mid = 0.5 * (target_wave[1:] + target_wave[:-1])
+    edges = np.concatenate([[2.0 * target_wave[0] - mid[0]], mid, [2.0 * target_wave[-1] - mid[-1]]])
+    cum = cumulative_trapezoid(spec, wave, initial=0.0)
+    return np.diff(np.interp(edges, wave, cum)) / np.diff(edges)
+
 
 def init_ssp_worker(rest_frame_wave_val):
     """
@@ -52,9 +63,7 @@ def _generate_single_ssp(age, logzsol, logu):
     # We use a standard internal wave grid for Bagpipes generation
     model_total = pipes.model_galaxy(current_model_components_total, spec_wavs=np.arange(100., 35000., 5.))
     
-    interp_func_total = interp1d(model_total.wavelengths, model_total.spectrum_full / L_SUN_ERG_S, 
-                                 kind='linear', bounds_error=False, fill_value=0.0)
-    spec_total_interpolated = interp_func_total(rest_frame_wave_target)
+    spec_total_interpolated = _rebin_flux_conserving(model_total.wavelengths, model_total.spectrum_full / L_SUN_ERG_S, rest_frame_wave_target)
 
     # Stellar Continuum Only (Nebular disabled)
     current_model_components_stellar = _ssp_worker_bagpipes_instance.copy()
@@ -62,15 +71,13 @@ def _generate_single_ssp(age, logzsol, logu):
     
     model_stellar = pipes.model_galaxy(current_model_components_stellar, spec_wavs=np.arange(100., 35000., 5.))
     
-    interp_func_stellar = interp1d(model_stellar.wavelengths, model_stellar.spectrum_full / L_SUN_ERG_S, 
-                                   kind='linear', bounds_error=False, fill_value=0.0)
-    spec_stellar_continuum_interpolated = interp_func_stellar(rest_frame_wave_target)
+    spec_stellar_continuum_interpolated = _rebin_flux_conserving(model_stellar.wavelengths, model_stellar.spectrum_full / L_SUN_ERG_S, rest_frame_wave_target)
 
     # Nebular Only
     spec_nebular_emission_interpolated = spec_total_interpolated - spec_stellar_continuum_interpolated
 
-    # surviving stellar mass fraction
-    surv_stellar_mass = 1.0 
+    # surviving stellar mass fraction: massformed = 0 is 1 Msun formed (log10), sfh.stellar_mass is log10 of the surviving mass
+    surv_stellar_mass = 10.0**model_total.sfh.stellar_mass
 
     return spec_stellar_continuum_interpolated.astype(np.float32), \
            spec_nebular_emission_interpolated.astype(np.float32), \

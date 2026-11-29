@@ -15,11 +15,24 @@ CUTOUT_PARAMS_STARS_GAS = {
     "stars": "Coordinates,Masses,Velocities,GFM_InitialMass,GFM_StellarFormationTime,GFM_Metallicity",
 }
 
+# Black hole (PartType5) fields needed by the AGN module. Added to the request only
+# when `include_bh=True` is passed to the cutout download functions.
+CUTOUT_PARAMS_BH = {
+    "bhs": "Coordinates,Velocities,BH_Mass,BH_Mdot,BH_MdotEddington,BH_MdotBondi,BH_Density,BH_Hsml,ParticleIDs",
+}
+CUTOUT_PARAMS_STARS_GAS_BH = {**CUTOUT_PARAMS_STARS_GAS, **CUTOUT_PARAMS_BH}
+
+# TNG black hole sub-grid model: radiative efficiency used in L = eps_r * Mdot * c^2
+# and in the Eddington accretion rate (Weinberger et al. 2017).
+TNG_BH_RADIATIVE_EFFICIENCY = 0.2
+
+# TNG code time unit is (kpc/h)/(km/s) = 0.978 Gyr/h, so a mass rate in
+# (1e10 Msun/h)/(0.978 Gyr/h) converts to Msun/yr with this factor (h cancels).
+TNG_MDOT_TO_MSUN_PER_YR = 1e+10 / (3.085678e+16 / 3.15576e+7)
+
 # Default black-hole fields for appending BH data to an existing sim file
 # (see append_tng_particles).
-CUTOUT_PARAMS_BHS = {
-    "bhs": "Coordinates,Velocities,BH_Mass,BH_Mdot,BH_MdotEddington,BH_Hsml,ParticleIDs",
-}
+CUTOUT_PARAMS_BHS = CUTOUT_PARAMS_BH
 
 # Maps the TNG API particle-type query keys to their HDF5 group names.
 PARTTYPE_GROUP = {
@@ -249,7 +262,7 @@ def _download_cutout(cutout_url, name, tag, api_key, params, split_requests):
     return name
 
 def download_cutout_subhalo_hdf5(snap_number, subhalo_id, api_key="api-key", sim='TNG50-1',
-                                 params=CUTOUT_PARAMS_STARS_GAS, name=None, split_requests=True):
+                                 params=CUTOUT_PARAMS_STARS_GAS, name=None, split_requests=True, include_bh=False):
     """
     Downloads the HDF5 data cutout for a specific subhalo.
 
@@ -269,11 +282,15 @@ def download_cutout_subhalo_hdf5(snap_number, subhalo_id, api_key="api-key", sim
         split_requests (bool): If True and `params` has several particle types, each
                                type is requested separately and merged locally,
                                which lowers the load on the server per request.
+        include_bh (bool): If True, black hole particles with the fields in
+                           CUTOUT_PARAMS_BH are added to the request (needed for AGN modeling).
 
     Returns:
         str: The filename of the downloaded HDF5 file.
     """
     snap_number, subhalo_id = int(snap_number), int(subhalo_id)
+    if include_bh and params is not None:
+        params = {**params, **CUTOUT_PARAMS_BH}
     url = f"{baseUrl_tng}{sim}/snapshots/{snap_number}/subhalos/{subhalo_id}/"
     sub = get(url, api_key=api_key)
     cutout_url = sub['cutouts']['subhalo']
@@ -283,7 +300,7 @@ def download_cutout_subhalo_hdf5(snap_number, subhalo_id, api_key="api-key", sim
     return _download_cutout(cutout_url, name, f"{snap_number}_{subhalo_id}", api_key, params, split_requests)
 
 def download_cutout_parent_halo_hdf5(snap_number, subhalo_id, api_key="api-key", sim='TNG50-1',
-                                     params=CUTOUT_PARAMS_STARS_GAS, name=None, split_requests=True):
+                                     params=CUTOUT_PARAMS_STARS_GAS, name=None, split_requests=True, include_bh=False):
     """
     Downloads the HDF5 data cutout for the parent halo of a specified subhalo.
 
@@ -300,11 +317,14 @@ def download_cutout_parent_halo_hdf5(snap_number, subhalo_id, api_key="api-key",
                                  Pass None to download the full cutout.
         name (str, optional): Desired output name.
         split_requests (bool): Request each particle type separately and merge locally.
+        include_bh (bool): If True, also request black hole particles (CUTOUT_PARAMS_BH).
 
     Returns:
         str: The filename of the downloaded HDF5 file.
     """
     snap_number, subhalo_id = int(snap_number), int(subhalo_id)
+    if include_bh and params is not None:
+        params = {**params, **CUTOUT_PARAMS_BH}
     url = f"{baseUrl_tng}{sim}/snapshots/{snap_number}/subhalos/{subhalo_id}/"
     sub = get(url, api_key=api_key)
     if name is None:
@@ -334,14 +354,36 @@ def get_basic_subhalo_properties(snap_number, subhalo_id, api_key="api-key", sim
     sub = get(url, params=params)
     return sub
 
-def make_sim_file_from_tng_data(input_hdf5, z, cosmo_h=0.6774, XH=0.76, output_hdf5='sim_file_tng.hdf5'):
+TNG_BOX_SIZE_CKPC_H = {'TNG50': 35000.0, 'TNG100': 75000.0, 'TNG300': 205000.0}   # comoving box sizes [ckpc/h] (TNG50-x, TNG100-x, TNG300-x)
+
+
+def unwrap_periodic(coords_list, box_kpc, ref=None, masses=None):
+    """
+    Minimum-image unwrapping of periodic-box coordinates : every coordinate is moved by whole box lengths to lie within
+    box_kpc/2 of `ref` along each axis. `ref` defaults to the mass-weighted circular mean of coords_list[0] (weights `masses`). Coordinates of a
+    galaxy that does not straddle the box edge are returned unchanged (bit for bit). Returns the list of unwrapped arrays and the reference point.
+    """
+    if ref is None:
+        c0 = np.asarray(coords_list[0], dtype=float); w = np.ones(len(c0)) if masses is None else np.asarray(masses, dtype=float)
+        ang = 2.0 * np.pi * c0 / box_kpc
+        ref = (np.arctan2((w[:, None] * np.sin(ang)).sum(0), (w[:, None] * np.cos(ang)).sum(0)) % (2.0 * np.pi)) * box_kpc / (2.0 * np.pi)
+    ref = np.asarray(ref, dtype=float)
+    out = []
+    for c in coords_list:
+        c = np.asarray(c, dtype=float)
+        out.append(c - box_kpc * np.round((c - ref) / box_kpc))
+    return out, ref
+
+
+def make_sim_file_from_tng_data(input_hdf5, z, cosmo_h=0.6774, XH=0.76, output_hdf5='sim_file_tng.hdf5', include_bh=True, box_size=None, sim=None):
     """
     Converts a raw TNG cutout into a standardized HDF5 file for analysis.
 
     This function extracts star and gas particle data, converts units from
     TNG-specific conventions to physical units (e.g., kpc, Msun), calculates
     additional properties like gas temperature, and saves the result to a
-    new HDF5 file.
+    new HDF5 file. If the cutout contains black hole particles (PartType5) and
+    `include_bh` is True, they are written to a 'bh' group (see `read_tng_bh_particles`).
 
     Args:
         input_hdf5 (str): Path to the raw TNG cutout HDF5 file to process.
@@ -349,6 +391,13 @@ def make_sim_file_from_tng_data(input_hdf5, z, cosmo_h=0.6774, XH=0.76, output_h
         cosmo_h (float): The dimensionless Hubble parameter 'h'.
         XH (float): The primordial mass fraction of hydrogen.
         output_hdf5 (str): The path for the new, processed HDF5 file.
+        include_bh (bool): If True, black hole particles are converted and stored.
+        box_size (float, optional): comoving box size [ckpc/h] for unwrapping periodic coordinates; if None, the cutout's Header attribute
+            'BoxSize' is used when present, else TNG_BOX_SIZE_CKPC_H[sim] when `sim` ('TNG50-1', 'TNG100-1', ...) is given. Without any of these the
+            coordinates are written as in the cutout (a warning is printed if the particles span more than 10 Mpc). Unwrapping:
+            minimum image around the most massive BH, or the mass-weighted circular mean of the stars if there is no BH
+            (`unwrap_periodic`); galaxies that do not straddle the box edge are unchanged.
+        sim (str, optional): simulation name, used only to look up the box size.
 
     Returns:
         None
@@ -401,10 +450,68 @@ def make_sim_file_from_tng_data(input_hdf5, z, cosmo_h=0.6774, XH=0.76, output_h
         gas_vel = np.zeros((1,3))
         gas_mass_H = [0]
     
-    f.close()
+    # get black hole particles data (absent in many low-mass subhalos)
+    bh = read_tng_bh_particles(f, z, cosmo_h=cosmo_h) if include_bh else None
 
+    # periodic box: unwrap particles of a subhalo that straddles the box edge 
+    if box_size is None and 'Header' in f and 'BoxSize' in f['Header'].attrs:
+        box_size = float(f['Header'].attrs['BoxSize'])
+    if box_size is None and sim is not None:
+        box_size = next((v for k, v in TNG_BOX_SIZE_CKPC_H.items() if str(sim).upper().startswith(k.upper() + '-') or str(sim).upper() == k.upper()), None)
+    f.close()
+    if box_size is not None:
+        box_kpc = float(box_size) * snap_a / cosmo_h
+        ref = bh['coords'][int(np.argmax(bh['mass']))] if (bh is not None and len(bh['mass']) > 0) else None
+        groups = [stars_coords, gas_coords] + ([bh['coords']] if bh is not None else [])
+        new, _ = unwrap_periodic(groups, box_kpc, ref=ref, masses=stars_mass if ref is None else None)
+        stars_coords, gas_coords = new[0], new[1]
+        if bh is not None: bh['coords'] = new[2]
+    else:
+        ext = max(np.ptp(stars_coords, axis=0).max() if len(stars_coords) else 0.0, np.ptp(np.asarray(gas_coords), axis=0).max())
+        if ext > 1.0e4:
+            print('make_sim_file_from_tng_data: particles span %.0f kpc: the subhalo probably straddles the periodic box edge; pass box_size or sim '
+                  'to unwrap the coordinates.' % ext)
+
+    bh_attrs = {'radiative_efficiency': TNG_BH_RADIATIVE_EFFICIENCY, 'source_sim': 'TNG'} if bh is not None else None
     create_hdf5_file(output_hdf5, stars_init_mass, stars_form_z, stars_mass, stars_zmet, stars_coords,
-                    stars_vel, gas_mass, gas_zmet, gas_sfr_inst, gas_temp, gas_coords, gas_vel, gas_mass_H)
+                    stars_vel, gas_mass, gas_zmet, gas_sfr_inst, gas_temp, gas_coords, gas_vel, gas_mass_H,
+                    bh=bh, bh_attrs=bh_attrs)
+
+def read_tng_bh_particles(f, z, cosmo_h=0.6774):
+    """
+    Reads black hole particles from an open TNG cutout and converts them to physical units.
+
+    Args:
+        f (h5py.File): Open TNG cutout file.
+        z (float): The redshift of the snapshot.
+        cosmo_h (float): The dimensionless Hubble parameter 'h'.
+
+    Returns:
+        dict or None: Arrays 'mass' [Msun], 'mdot' and 'mdot_edd' [Msun/yr], 'coords' [kpc],
+                      'vel' [km/s], 'hsml' [kpc], and, when present in the cutout,
+                      'mdot_bondi' [Msun/yr], 'density' [Msun/kpc^3] and 'id'.
+                      None if the cutout has no black holes.
+    """
+    if 'PartType5' not in f or 'BH_Mass' not in f['PartType5']:
+        return None
+
+    snap_a = 1.0/(1.0 + z)
+    g = f['PartType5']
+    bh = {
+        'mass': g['BH_Mass'][:] * 1e+10 / cosmo_h,
+        'mdot': g['BH_Mdot'][:] * TNG_MDOT_TO_MSUN_PER_YR,
+        'mdot_edd': g['BH_MdotEddington'][:] * TNG_MDOT_TO_MSUN_PER_YR,
+        'coords': g['Coordinates'][:] * snap_a / cosmo_h,   # in kpc
+        'vel': g['Velocities'][:] * np.sqrt(snap_a),        # peculiar velocities in km/s
+        'hsml': g['BH_Hsml'][:] * snap_a / cosmo_h,         # in kpc
+    }
+    if 'BH_MdotBondi' in g:
+        bh['mdot_bondi'] = g['BH_MdotBondi'][:] * TNG_MDOT_TO_MSUN_PER_YR
+    if 'BH_Density' in g:
+        bh['density'] = g['BH_Density'][:] * 1e+10 * cosmo_h**2 / snap_a**3   # in Msun/kpc^3
+    if 'ParticleIDs' in g:
+        bh['id'] = g['ParticleIDs'][:]
+    return bh
 
 
 # Group names used in the standardized simulation file for each particle type.
@@ -430,11 +537,19 @@ TNG_FIELD_CONVERSIONS = {
     "Density": ("density", lambda d, a, h: d * 1e+10 * h * h / (a ** 3), "Msun/kpc^3"),
     "SubfindHsml": ("hsml", lambda d, a, h: d * a / h, "kpc"),
     "StellarHsml": ("hsml", lambda d, a, h: d * a / h, "kpc"),
-    "BH_Mass": ("bh_mass", lambda d, a, h: d * 1e+10 / h, "Msun"),
-    "BH_Mdot": ("bh_mdot", lambda d, a, h: d * (1e+10 / h) / (0.978 / h), "Msun/Gyr"),
-    "BH_MdotEddington": ("bh_mdot_edd", lambda d, a, h: d * (1e+10 / h) / (0.978 / h), "Msun/Gyr"),
-    "BH_Hsml": ("bh_hsml", lambda d, a, h: d * a / h, "kpc"),
     "ParticleIDs": ("ids", lambda d, a, h: d, ""),
+}
+
+# Black hole fields follow the 'bh' group layout of make_sim_file_from_tng_data
+# (see read_tng_bh_particles), which is what the AGN module reads.
+TNG_BH_FIELD_CONVERSIONS = {
+    "BH_Mass": ("mass", lambda d, a, h: d * 1e+10 / h, "Msun"),
+    "BH_Mdot": ("mdot", lambda d, a, h: d * TNG_MDOT_TO_MSUN_PER_YR, "Msun/yr"),
+    "BH_MdotEddington": ("mdot_edd", lambda d, a, h: d * TNG_MDOT_TO_MSUN_PER_YR, "Msun/yr"),
+    "BH_MdotBondi": ("mdot_bondi", lambda d, a, h: d * TNG_MDOT_TO_MSUN_PER_YR, "Msun/yr"),
+    "BH_Density": ("density", lambda d, a, h: d * 1e+10 * h * h / (a ** 3), "Msun/kpc^3"),
+    "BH_Hsml": ("hsml", lambda d, a, h: d * a / h, "kpc"),
+    "ParticleIDs": ("id", lambda d, a, h: d, ""),
 }
 
 def _normalize_params(params):
@@ -609,13 +724,18 @@ def append_particles_to_sim_file(input_hdf5, z, sim_file, params, cosmo_h=0.6774
                 idx = np.where(gin['GFM_StellarFormationTime'][:] > 0)[0]
 
             gout = fout.require_group(sim_group)
+            if ptype == 'bhs':
+                if 'radiative_efficiency' not in gout.attrs:
+                    gout.attrs['radiative_efficiency'] = TNG_BH_RADIATIVE_EFFICIENCY
+                if 'source_sim' not in gout.attrs:
+                    gout.attrs['source_sim'] = 'TNG'
             for field in fields:
                 dm_mass = (ptype == 'dm' and field == 'Masses' and 'Header' in fin
                            and 'MassTable' in fin['Header'].attrs)
                 if gin is not None and field not in gin and not dm_mass:
                     raise KeyError(f"{part_group}/{field} is not in {input_hdf5}. "
                                    "Fetch it first with append_particles_to_cutout.")
-                conv = TNG_FIELD_CONVERSIONS.get(field)
+                conv = (TNG_BH_FIELD_CONVERSIONS.get(field) if ptype == 'bhs' else None) or TNG_FIELD_CONVERSIONS.get(field)
                 name = field_names.get((ptype, field), conv[0] if conv else field)
 
                 if gin is None:
