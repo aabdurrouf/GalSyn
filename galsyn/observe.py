@@ -43,6 +43,41 @@ def resize_psf(psf, input_pixel_scale, output_pixel_scale, order=3):
     return result
 
 
+def area_rebin(data, initial_scale, final_scale):
+    """Exact flux-conserving resampling of an image (or of every slice of a cube) from pixels of `initial_scale` to pixels of
+    `final_scale` (same units, e.g. arcsec). Each output pixel receives the flux of the input pixels it overlaps, weighted by the
+    overlapping area, so a point source stays in the output pixel(s) that contain it and the total flux is kept exactly
+    (replaces the bilinear/bicubic zoom + global rescaling, which lost or smeared point sources).
+
+    Geometry: input and output grids share their lower corner (FITS pixel edge 0.5), as assumed by the WCS update of the mosaic
+    class; output pixel j covers input coordinates [j*f, (j+1)*f) with f = final_scale / initial_scale. The output has
+    ceil(n_in / f) pixels per axis: every output pixel is exactly `final_scale` wide, and the last one may extend past the input
+    field, in which case it holds only the flux that falls inside the field. Works for any f > 0 (f < 1 spreads each input
+    pixel's flux evenly over the finer pixels). The last two axes are the spatial ones (y, x); NaN counts as zero flux.
+
+    Units: `data` must be flux per pixel (F_lambda or F_nu per pixel, or any quantity that adds up over area). The classes below convert
+    their input to erg/s/cm2/A per pixel first (MJy/sr times the input pixel solid angle; AB magnitudes to linear flux) and convert back
+    with the new pixel area afterwards. Do not pass surface brightness (MJy/sr) or magnitudes directly.
+    """
+    data = np.asarray(data, dtype=float)
+    if np.isclose(initial_scale, final_scale, rtol=1e-9, atol=0.0):
+        return data.copy()
+    f = final_scale / initial_scale
+    if abs(f - round(f)) < 1e-9 * f:                                     # e.g. 0.03 / 0.01 = 2.9999999999999996
+        f = float(round(f))
+
+    def weights(n_in):
+        n_out = max(int(np.ceil(n_in / f - 1e-9)), 1)
+        lo_in, hi_in = np.arange(n_in, dtype=float), np.arange(1, n_in + 1, dtype=float)
+        lo_out, hi_out = np.arange(n_out) * f, np.arange(1, n_out + 1) * f
+        w = np.clip(np.minimum(hi_out[:, None], hi_in[None, :]) - np.maximum(lo_out[:, None], lo_in[None, :]), 0.0, None)
+        w[w < 1e-9] = 0.0
+        return w / w.sum(axis=0, keepdims=True)                          # each input pixel's flux is shared out completely
+
+    wy, wx = weights(data.shape[-2]), weights(data.shape[-1])
+    return np.einsum('jy,...yx,ix->...ji', wy, np.nan_to_num(data, nan=0.0), wx, optimize=True)
+
+
 class GalSynMockObservation_imaging:
     """
     A class to simulate observational effects on synthetic galaxy images,
@@ -136,39 +171,8 @@ class GalSynMockObservation_imaging:
         self.hdul.close()
 
     def _rebin_map_flux(self, data, initial_scale, final_scale):
-        """
-        Rebins a 2D array by an integer or fractional factor while conserving flux.
-        Uses bilinear interpolation for fractional factors with empirical 
-        flux normalization.
-        """
-        if np.isclose(initial_scale, final_scale):
-            return data
-        
-        factor = final_scale / initial_scale
-        
-        # If integer factor, use optimized reshaping
-        if np.isclose(factor % 1, 0):
-            f = int(np.round(factor))
-            y, x = data.shape
-            new_y, new_x = y // f, x // f
-            reshaped = data[:new_y*f, :new_x*f].reshape(new_y, f, new_x, f)
-            return reshaped.sum(axis=(1, 3))
-        else:
-            # Fractional rebinning using bilinear interpolation
-            from scipy.ndimage import zoom
-            # Use order=1 for smoother sub-pixel area weighting
-            resampled = zoom(data, 1/factor, order=1, prefilter=False)
-            
-            # Apply theoretical area scaling
-            resampled *= (factor**2)
-            
-            # Enforce exact empirical flux conservation
-            sum_in = np.nansum(data)
-            sum_out = np.nansum(resampled)
-            if sum_out != 0 and not np.isnan(sum_out):
-                resampled *= (sum_in / sum_out)
-                
-            return resampled
+        """Flux-conserving resampling to the new pixel scale: exact area overlap, see area_rebin."""
+        return area_rebin(data, initial_scale, final_scale)
 
     def _get_flux_data(self, filter_name, dust_attenuation=True):
         """
@@ -409,30 +413,8 @@ class GalSynMockObservation_ifu:
         return param(wavelength) if callable(param) else param
 
     def _rebin_map_flux(self, data, initial_scale, final_scale):
-        """
-        Improved spatial resampling using bicubic interpolation and 
-        exact flux conservation, updated to resolve UserWarning.
-        """
-        if np.isclose(initial_scale, final_scale):
-            return data
-        
-        factor = final_scale / initial_scale
-        from scipy.ndimage import zoom
-        
-        # Updated with mode='grid-constant' to match grid_mode=True
-        resampled = zoom(data, 1/factor, order=3, prefilter=True, 
-                        grid_mode=True, mode='grid-constant')
-        
-        # Flux scaling based on pixel area change
-        resampled *= (factor**2)
-        
-        # Final safety check for absolute conservation
-        sum_in = np.nansum(data)
-        sum_out = np.nansum(resampled)
-        if sum_out != 0 and not np.isnan(sum_out):
-            resampled *= (sum_in / sum_out)
-                
-        return resampled
+        """Flux-conserving resampling to the new pixel scale: exact area overlap, see area_rebin."""
+        return area_rebin(data, initial_scale, final_scale)
 
     def process_datacube(self, dust_attenuation=None, apply_noise_to_cube=True):
         print("\nStarting IFU Pipeline...")
@@ -454,11 +436,7 @@ class GalSynMockObservation_ifu:
 
             # 2. Improved Spatial Resampling
             print(f"  Resampling spatially to {self.final_pixel_scale_arcsec:.4f} arcsec...")
-            sample_slice = self._rebin_map_flux(cube_wave_cut[0], self.initial_pixel_scale_arcsec, self.final_pixel_scale_arcsec)
-            resampled_cube = np.zeros((len(self.desired_wave_grid), sample_slice.shape[0], sample_slice.shape[1]))
-            
-            for i in range(len(self.desired_wave_grid)):
-                resampled_cube[i] = self._rebin_map_flux(cube_wave_cut[i], self.initial_pixel_scale_arcsec, self.final_pixel_scale_arcsec)
+            resampled_cube = self._rebin_map_flux(cube_wave_cut, self.initial_pixel_scale_arcsec, self.final_pixel_scale_arcsec)
 
             # 3. Spectral Smoothing
             print(f"  Smoothing spectra to R={self.spectral_resolution_R}...")
@@ -736,44 +714,8 @@ class GalSynMockObservation_mosaic:
             )
 
     def _rebin_map_flux(self, data, initial_scale, final_scale):
-        """
-        Flux-conserving 2D resampling. Identical to the method used in
-        GalSynMockObservation_imaging: exact integer block-sum for integer
-        scale factors, bilinear zoom with empirical renormalisation for
-        fractional factors.
-
-        Parameters
-        ----------
-        data          : 2D ndarray
-        initial_scale : float  (arcsec/pixel)
-        final_scale   : float  (arcsec/pixel)
-
-        Returns
-        -------
-        resampled : 2D ndarray  (flux conserved)
-        """
-        if np.isclose(initial_scale, final_scale):
-            return data.copy()
-
-        factor = final_scale / initial_scale
-
-        if np.isclose(factor % 1, 0):
-            # Exact integer downsampling via block summation
-            f = int(np.round(factor))
-            y, x = data.shape
-            new_y, new_x = y // f, x // f
-            reshaped = data[:new_y * f, :new_x * f].reshape(new_y, f, new_x, f)
-            return reshaped.sum(axis=(1, 3))
-        else:
-            from scipy.ndimage import zoom
-            resampled = zoom(data, 1.0 / factor, order=1, prefilter=False)
-            resampled *= factor**2
-            # Enforce exact flux conservation empirically
-            sum_in  = np.nansum(data)
-            sum_out = np.nansum(resampled)
-            if sum_out != 0 and not np.isnan(sum_out):
-                resampled *= sum_in / sum_out
-            return resampled
+        """Flux-conserving resampling to the new pixel scale: exact area overlap, see area_rebin."""
+        return area_rebin(data, initial_scale, final_scale)
 
     def _update_wcs_for_resampling(self, header, initial_scale, final_scale):
         """
@@ -813,10 +755,9 @@ class GalSynMockObservation_mosaic:
         if 'PIXSIZE' in new_header:
             new_header['PIXSIZE'] = final_scale
 
-        if 'NAXIS1' in new_header:
-            new_header['NAXIS1'] = int(np.round(new_header['NAXIS1'] / ratio))
-        if 'NAXIS2' in new_header:
-            new_header['NAXIS2'] = int(np.round(new_header['NAXIS2'] / ratio))
+        for key in ('NAXIS1', 'NAXIS2'):          # same output size as area_rebin
+            if key in new_header:
+                new_header[key] = area_rebin(np.zeros((1, int(new_header[key]))), initial_scale, final_scale).shape[1]
 
         return new_header
 

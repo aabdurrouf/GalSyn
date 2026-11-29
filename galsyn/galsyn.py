@@ -41,10 +41,10 @@ class GalaxySynthesizer:
         self._filters = filters
         self._filter_transmission_path = filter_transmission_path
         self._load_config_defaults()
-        self._dust_method = 'los'
+        self._dust_method = 'los_physical'
         self._av_sfrden_relation = None
         self._dim_kpc = None
-        self._smoothing_length = 0.15
+        self._smoothing_length = 0.25
         self._pix_arcsec = None
         self._pix_kpc = 0.1
         self._flux_unit = 'MJy/sr'
@@ -54,7 +54,6 @@ class GalaxySynthesizer:
         self._initdim_kpc = 100
         self._initdim_mass_fraction = 0.99
         self._name_out_img = None
-        self._use_precomputed_ssp = True
         self._ssp_filepath = None
         self._ssp_interpolation_method = 'nearest'
         self._output_pixel_spectra = False
@@ -73,22 +72,12 @@ class GalaxySynthesizer:
         # Cosmology
         self._cosmo_str = getattr(config, 'COSMO', "Planck18")
 
-        # IMF setup (FSPS specific, but kept for consistency if FSPS is chosen)
-        self._imf_type = getattr(config, 'IMF_TYPE', 1)
-        self._imf_upper_limit = getattr(config, 'IMF_UPPER_LIMIT', 120.0)
-        self._imf_lower_limit = getattr(config, 'IMF_LOWER_LIMIT', 0.08)
-        self._imf1 = getattr(config, 'IMF1', 1.3)
-        self._imf2 = getattr(config, 'IMF2', 2.3)
-        self._imf3 = getattr(config, 'IMF3', 2.3)
-        self._vdmc = getattr(config, 'VDMC', 0.08)
-        self._mdave = getattr(config, 'MDAVE', 0.5)
-
         # Nebular emission
         self._log_xi_ion = getattr(config, 'LOG_XI_ION', 25.39)
         self._epsilon = getattr(config, 'EPSILON', 0.3)
 
         # IGM absorption
-        self._igm_type = getattr(config, 'IGM_TYPE', 0)
+        self._igm_type = getattr(config, 'IGM_TYPE', 1)
 
         # Dust attenuation tau normalization as function of redshift
         self._scale_dust_redshift = getattr(config, 'SCALE_DUST_REDSHIFT', "Vogelsberger20")
@@ -101,6 +90,13 @@ class GalaxySynthesizer:
         self._dust_index_bc = getattr(config, 'DUST_INDEX_BC', -0.7)
         self._t_esc = getattr(config, 'T_ESC', 0.01)
         self._dust_eta = getattr(config, 'DUST_ETA', 1.0)
+        self._bc_method = 'covering'         # 'covering' or 'power_law'
+        self._bc_fcov = 0.26                 # calibrated against SKIRT/MAPPINGS-III
+        self._physical_dust_params = None    # overrides of dust.PHYSICAL_CONTINUUM_V1 for dust_method='los_physical'
+        self._include_agn = False            # AGN module (galsyn.agn): BH accretion-disk emission
+        self._agn_params = {}
+        self._add_dust_emission = False      # dust-emission module (galsyn.dust_emission): DL07 re-radiation of the absorbed light
+        self._dust_emission_params = {}
         self._salim_a0 = getattr(config, 'SALIM_A0', -4.30)
         self._salim_a1 = getattr(config, 'SALIM_A1', 2.71)
         self._salim_a2 = getattr(config, 'SALIM_A2', -0.191)
@@ -297,111 +293,8 @@ class GalaxySynthesizer:
         self._ssp_code = value.upper()
 
     @property
-    def imf_type(self):
-        """int: FSPS initial mass function (IMF) type (e.g., 1 for Chabrier)."""
-        return self._imf_type
-
-    @imf_type.setter
-    def imf_type(self, value):
-        if not isinstance(value, int) or value not in [0, 1, 2, 3, 4, 5]:
-            raise ValueError("imf_type must be an integer (0, 1, 2, 3, 4, or 5). For imf_type=5, the power law IMF form is specified in data directory within FSPS.")
-        self._imf_type = value
-
-    @property
-    def imf_upper_limit(self):
-        """The upper limit of the IMF for FSPS, in solar masses. Defaults to 120"""
-        return self._imf_upper_limit
-
-    @imf_upper_limit.setter
-    def imf_upper_limit(self, value):
-        if not isinstance(value, (int, float)) or value <= 0:
-            raise ValueError("imf_upper_limit must be a positive number.")
-        self._imf_upper_limit = float(value)
-
-    @property
-    def imf_lower_limit(self):
-        """The lower limit of the IMF for FSPS, in solar masse. Defaults to 0.08"""
-        return self._imf_lower_limit
-
-    @imf_lower_limit.setter
-    def imf_lower_limit(self, value):
-        if not isinstance(value, (int, float)) or value <= 0:
-            raise ValueError("imf_lower_limit must be a positive number.")
-        self._imf_lower_limit = value
-
-    @property
-    def imf1(self):
-        """float: Logarithmic slope of the IMF over the range 0.08 < M < 0.5 Msun.
-
-        Only used if `ssp_code=FSPS` and `imf_type=2` (a Kroupa-like broken power-law). Default: 1.3.
-        """
-        return self._imf1
-
-    @imf1.setter
-    def imf1(self, value):
-        if not isinstance(value, (int, float)):
-            raise ValueError("imf1 must be a number.")
-        self._imf1 = value
-
-    @property
-    def imf2(self):
-        """float: Logarithmic slope of the IMF over the range 0.5 < M < 1.0 Msun.
-
-        Only used if `ssp_code=FSPS` and `imf_type=2` (a Kroupa-like broken power-law). Default: 2.3.
-        """
-        return self._imf2
-
-    @imf2.setter
-    def imf2(self, value):
-        if not isinstance(value, (int, float)):
-            raise ValueError("imf2 must be a number.")
-        self._imf2 = value
-
-    @property
-    def imf3(self):
-        """float: Logarithmic slope of the IMF over the range 1.0 < M < 120 Msun.
-
-        Only used if `ssp_code=FSPS` and `imf_type=2` (a Kroupa-like broken power-law). Default: 2.3.
-        """
-        return self._imf3
-
-    @imf3.setter
-    def imf3(self, value):
-        if not isinstance(value, (int, float)):
-            raise ValueError("imf3 must be a number.")
-        self._imf3 = value
-
-    @property
-    def vdmc(self):
-        """float: IMF parameter defined in van Dokkum (2008).
-
-        Only used if `ssp_code=FSPS` and `imf_type=3`. Default: 0.08.
-        """
-        return self._vdmc
-
-    @vdmc.setter
-    def vdmc(self, value):
-        if not isinstance(value, (int, float)):
-            raise ValueError("vdmc must be a number.")
-        self._vdmc = value
-
-    @property
-    def mdave(self):
-        """float: IMF parameter defined in Dave (2008).
-
-        Only used if `ssp_code=FSPS` and `imf_type=4`. Default: 0.5.
-        """
-        return self._mdave
-
-    @mdave.setter
-    def mdave(self, value):
-        if not isinstance(value, (int, float)):
-            raise ValueError("mdave must be a number.")
-        self._mdave = value
-
-    @property
     def igm_type(self):
-        """IGM absorption model type. Options are: 0 for Madau et al. 1995 and 1 for Inoue et al. 2014. Defaults to 0. """
+        """IGM absorption model type. Options are: 0 for Madau et al. 1995 and 1 for Inoue et al. 2014. Defaults to 1 (Inoue+14). """
         return self._igm_type
 
     @igm_type.setter
@@ -412,14 +305,14 @@ class GalaxySynthesizer:
 
     @property
     def dust_method(self):
-        """str: Framework for diffuse ISM dust: 'los' or 'sfr_AV'."""
+        """str: Framework for diffuse ISM dust: 'los_physical' (default), 'los' or 'sfr_AV'."""
         return self._dust_method
 
     @dust_method.setter
     def dust_method(self, value):
-        """Dust modeling method for diffuse ISM. Options are: 'los' or 'sfr_AV'. sfr_AV uses the log(AV)-log(SFR density) relation with SFR being calculated on 100 Myr timescale."""
-        if value not in ['los', 'sfr_AV']:
-            raise ValueError("dust_method must be either 'los' or 'sfr_AV'.")
+        """Dust modeling method for diffuse ISM. Options are: 'los', 'sfr_AV' or 'los_physical' (line-of-sight with the physical per-star law calibrated against SKIRT, dust.PHYSICAL_CONTINUUM_V1: tau_V = tau_g(z) s and A_lambda = Gamma(tau_V kappa_lambda), i.e. the calibrated star-dust geometry acting at every wavelength on a swappable grain curve kappa (default Zubko+04 absorption); see physical_dust_params; ignores scale_dust_redshift, dust_index, bump_amp, bump_dwave, dust_law). sfr_AV gives every working pixel one diffuse A_V from the log(AV)-log(SFR density) relation av_sfrden_relation, with the SFR density from the INSTANTANEOUS SFR of the gas in the pixel; without a relation the built-in relation that emerges from los_physical is used, with the los_physical effective curve."""
+        if value not in ['los', 'sfr_AV', 'los_physical']:
+            raise ValueError("dust_method must be 'los', 'sfr_AV' or 'los_physical'.")
         self._dust_method = value
 
     @property
@@ -452,6 +345,99 @@ class GalaxySynthesizer:
         if not isinstance(value, (int, float, dict)):
             raise ValueError("dust_index must be a number or a dictionary.")
         self._dust_index = value
+
+    @property
+    def bc_method(self):
+        """str: Birth-cloud model for stars younger than t_esc: 'power_law' (dust_eta and dust_index_bc) or 'covering', the default
+        (covering screen calibrated against SKIRT with MAPPINGS-III star-forming regions: A_BC = -2.5 log10[1 - bc_fcov + bc_fcov T(lambda; Z)],
+        independent of the diffuse A_V, applied to continuum and nebular emission)."""
+        return self._bc_method
+
+    @bc_method.setter
+    def bc_method(self, value):
+        if value not in ('power_law', 'covering'):
+            raise ValueError("bc_method must be 'power_law' or 'covering'.")
+        self._bc_method = value
+
+    @property
+    def include_agn(self):
+        """bool: Add the AGN accretion-disk emission of the BH particles (needs a 'bh' group in the sim file). Defaults to False."""
+        return self._include_agn
+
+    @include_agn.setter
+    def include_agn(self, value):
+        if not isinstance(value, bool):
+            raise ValueError("include_agn must be True or False.")
+        self._include_agn = value
+
+    @property
+    def agn_params(self):
+        """dict: Options of the AGN model, e.g. {'lambda_crit': 0.1, 'lbol_min': 1e40, 'disk_cutoff_lambda': None, 'emission_lines': True,
+        'thin_disk_corr': False, 'eps_r': None, 'adaf': True, 'torus_cover': 'ricci17', 'host_clearing': {'log_edd': -2.0, 'av_max': 0.1},
+        'f_scatt': 0.01, 'store_los_tau': False}. Missing keys take the defaults of galsyn.agn (calibrated; the uncalibrated
+        behaviour is torus_cover=0.5, host_clearing=None, f_scatt=0)."""
+        return self._agn_params
+
+    @agn_params.setter
+    def agn_params(self, value):
+        if not isinstance(value, dict):
+            raise ValueError("agn_params must be a dictionary.")
+        self._agn_params = dict(value)
+
+    @property
+    def add_dust_emission(self):
+        """bool: Re-radiate the light absorbed by dust in the IR (Draine & Li 2007 models, energy balance per spaxel) and add it to the
+        dusty images and spectra; also switches on the AGN torus IR when include_agn is on. Defaults to False
+        (FUV-to-NIR synthesis, outputs unchanged)."""
+        return self._add_dust_emission
+
+    @add_dust_emission.setter
+    def add_dust_emission(self, value):
+        if not isinstance(value, bool):
+            raise ValueError("add_dust_emission must be True or False.")
+        self._add_dust_emission = value
+
+    @property
+    def dust_emission_params(self):
+        """dict: Options of the dust-emission model, e.g. {'dtm': 0.3, 'qpah': 'draine07', 'ir_rest_wave_max': 1e7}. Missing keys take the
+        defaults of galsyn.dust_emission.DUST_EMISSION_DEFAULTS."""
+        return self._dust_emission_params
+
+    @dust_emission_params.setter
+    def dust_emission_params(self, value):
+        if not isinstance(value, dict):
+            raise ValueError("dust_emission_params must be a dictionary.")
+        self._dust_emission_params = dict(value)
+
+    @property
+    def physical_dust_params(self):
+        """dict or None: Overrides of dust.PHYSICAL_CONTINUUM_V1 for dust_method='los_physical'. Keys: 'grain'
+        (a ready-made name: 'zubko04' (default), 'wd01_mw', 'wd01_lmc', 'wd01_smc', 'themis', 'draineli07'; a file name in galsyn/data or a path to a
+        table with columns wavelength [micron], k_ext, k_abs, k_sca per dust mass; or a dict {'wave_um', 'k_abs', 'k_sca'}),
+        'inclination_term' (default True: parameter set dust.PHYSICAL_CONTINUUM_V2 with the viewing-angle term beta_i (cos i - <cos i>),
+        cos i from the stellar disk normal and the viewing angles, beta_i scaled by the grain albedo; False: PHYSICAL_CONTINUUM_V1 without it),
+        'fixed_dust_mass' (True: shift the calibrated normalisation lt by log10 of the grains' kappa_V relative to the calibration grains, i.e. the
+        same dust mass with other grains; validated against SKIRT with SMC grains),
+        'eps' (fraction of the scattering cross section removed: kappa = k_abs + (1-eps) k_sca, normalised at 5500 A; default 1 = absorption only),
+        and the calibrated 'lt', 'beta_z', 'p', 'w'. Defaults to None (the calibrated law with the Zubko+04 grains of the SKIRT runs)."""
+        return self._physical_dust_params
+
+    @physical_dust_params.setter
+    def physical_dust_params(self, value):
+        if value is not None and not isinstance(value, dict):
+            raise ValueError("physical_dust_params must be a dictionary or None.")
+        self._physical_dust_params = None if value is None else dict(value)
+
+    @property
+    def bc_fcov(self):
+        """float: Covering fraction of the birth clouds for bc_method='covering'. Defaults to 0.26 (posterior median of the calibration against SKIRT with MAPPINGS-III regions; 68%: 0.251-0.266; galaxy-to-galaxy range 0.21-0.31)."""
+        return self._bc_fcov
+
+    @bc_fcov.setter
+    def bc_fcov(self, value):
+        if not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
+            raise ValueError("bc_fcov must be a number between 0 and 1.")
+        self._bc_fcov = float(value)
 
     @property
     def t_esc(self):
@@ -631,9 +617,7 @@ class GalaxySynthesizer:
     
     @property
     def ssp_filepath(self):
-        """str or None: Path to a pre-computed SSP grid HDF5 file.
-        This file should be provided when `use_precomputed_ssp` is True.
-        """
+        """str or None: Path to the pre-computed SSP grid HDF5 file (required; see ssp_generator_fsps / ssp_generator_bagpipes)."""
         return self._ssp_filepath
 
     @ssp_filepath.setter
@@ -641,17 +625,6 @@ class GalaxySynthesizer:
         if value is not None and not isinstance(value, str):
             raise ValueError("ssp_filepath must be a string or None.")
         self._ssp_filepath = value
-
-    @property
-    def use_precomputed_ssp(self):
-        """bool: If True, use a pre-computed SSP grid file for synthesis."""
-        return self._use_precomputed_ssp
-
-    @use_precomputed_ssp.setter
-    def use_precomputed_ssp(self, value):
-        if not isinstance(value, bool):
-            raise ValueError("use_precomputed_ssp must be a boolean (True/False).")
-        self._use_precomputed_ssp = value
 
     @property
     def ssp_interpolation_method(self):
@@ -752,7 +725,7 @@ class GalaxySynthesizer:
                       (e.g., dim_kpc=50, ssp_code='BAGPIPES').
         """
         for key, value in kwargs.items():
-            # Check if the attribute exists as a property setter (e.g., _imf_type has imf_type.setter)
+            # Check if the attribute exists as a property setter (e.g., _igm_type has igm_type.setter)
             if hasattr(self, key):
                 try:
                     setattr(self, key, value)
@@ -783,15 +756,16 @@ class GalaxySynthesizer:
 
     def check_ssp_filepath(self):
         """
-        Check consistency of the specified SSP file path and `use_precomputed_ssp`.
+        Check that the pre-computed SSP grid file is set and exists.
 
         Raises:
+            ValueError: If no SSP file is set.
             FileNotFoundError: If the specified SSP file does not exist.
         """
-        if self.use_precomputed_ssp:
-            if self._ssp_filepath is not None and not os.path.exists(self._ssp_filepath):
-                raise FileNotFoundError(f"SSP file not found at specified path: {self._ssp_filepath}")
-        pass
+        if self._ssp_filepath is None:
+            raise ValueError("ssp_filepath is required: GalSyn reads the SSP spectra from a pre-computed grid.")
+        if not os.path.exists(self._ssp_filepath):
+            raise FileNotFoundError(f"SSP file not found at specified path: {self._ssp_filepath}")
 
     # Method to run the synthesis process
     def run_synthesis(self):
@@ -808,30 +782,26 @@ class GalaxySynthesizer:
 
         try:
             if self.ssp_code == 'FSPS':
-                # Call the generate_images function from galsyn_run_fsps
                 generate_images_func = galsyn_run_fsps.generate_images
-                # FSPS-specific IMF parameters are passed
-                ssp_params = {
-                    'imf_type': self.imf_type,
-                    'imf_upper_limit': self.imf_upper_limit,
-                    'imf_lower_limit': self.imf_lower_limit,
-                    'imf1': self.imf1,
-                    'imf2': self.imf2,
-                    'imf3': self.imf3,
-                    'vdmc': self.vdmc,
-                    'mdave': self.mdave,
-                }
             elif self.ssp_code == 'BAGPIPES':
-                # Call the generate_images function from galsyn_run_bagpipes
                 generate_images_func = galsyn_run_bagpipes.generate_images
-                # Bagpipes does not use these IMF parameters directly for SSP generation
-                # but they are still part of the GalaxySynthesizer, so we pass only relevant ones.
-                ssp_params = {} # Bagpipes IMF type is fixed to Kroupa (2001)
             else:
                 raise ValueError(f"Unsupported SSP code: {self.ssp_code}")
-            
+
+            ssp_params = {
+                'bc_method': self.bc_method,
+                'bc_fcov': self.bc_fcov,
+            }
+            if self.include_agn:      # AGN module (only passed when on, so the default call is unchanged)
+                ssp_params.update(include_agn=True, agn_params=self.agn_params)
+                ssp_params['agn_params'] = {**self.agn_params, 'torus_emission': self.add_dust_emission}   # torus IR only with dust emission
+            if self.add_dust_emission:      # dust-emission module (only passed when on)
+                ssp_params.update(add_dust_emission=True, dust_emission_params=self.dust_emission_params)
+            if self.dust_method == 'los_physical':      # physical law (only passed when used)
+                ssp_params['physical_dust_params'] = self.physical_dust_params
+
             if self.dust_method == 'sfr_AV' and self.av_sfrden_relation is None:
-                print("Warning: dust_method='sfr_AV' but no av_sfrden_relation provided.")
+                print("dust_method='sfr_AV' without av_sfrden_relation: using the built-in relation that emerges from los_physical.")
 
             # Common parameters for both SSP codes
             common_params = {
@@ -869,7 +839,6 @@ class GalaxySynthesizer:
                 'salim_B': self.salim_B,
                 'initdim_kpc': self.initdim_kpc,
                 'initdim_mass_fraction': self.initdim_mass_fraction,
-                'use_precomputed_ssp': self.use_precomputed_ssp, 
                 'ssp_filepath': self.ssp_filepath, 
                 'ssp_interpolation_method': self.ssp_interpolation_method, 
                 'output_pixel_spectra': self.output_pixel_spectra, 
