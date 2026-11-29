@@ -12,6 +12,9 @@ This section provides practical guides and examples to help you get started with
    tutorials/ssp_grids
    tutorials/setting_filters
    tutorials/run_synthesis
+   tutorials/dust_attenuation
+   tutorials/dust_emission
+   tutorials/agn
    tutorials/sfh_reconstruct
    tutorials/observe
    tutorials/analyze_props

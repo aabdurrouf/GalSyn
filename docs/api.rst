@@ -9,7 +9,9 @@ This section provides a detailed reference for all classes, functions, and modul
 
    api/galsyn
    api/config
+   api/agn
    api/dust
+   api/dust_emission
    api/galsyn_run_bagpipes
    api/galsyn_run_fsps
    api/imgutils
