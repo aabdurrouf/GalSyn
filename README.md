@@ -95,6 +95,13 @@ archivePrefix = {arXiv},
 - **Removed.** On-the-fly SSP generation: `ssp_filepath` is now required, and `use_precomputed_ssp` and the IMF properties of `GalaxySynthesizer` (`imf_type`, `imf_upper_limit`, `imf_lower_limit`, `imf1`, `imf2`, `imf3`, `vdmc`, `mdave`) are gone, as are the IMF entries of `config.py`. The IMF is set when the SSP grid is generated.
 - **IGM default.** `igm_type` now defaults to 1 (Inoue et al. 2014).
 
+### 2026-10-18 (v0.1.9)
+- **Appending particles to existing files.** New functions in `simutils_tng`: `append_particles_to_cutout` fetches extra particle types or fields for a TNG cutout that was already downloaded, `append_particles_to_sim_file` adds them to an existing standardized simulation file without rebuilding it, and `append_tng_particles` does both in one call (by default it adds the black hole particles).
+
+### 2026-10-09 (v0.1.8)
+- **Lighter installation.** The list of required dependencies was trimmed, Python 3.9 or later is now required, and the installation guide explains how to install the optional packages (FSPS, Bagpipes).
+- **Documentation.** Fixed the build of the API reference.
+
 ### 2026-10-08 (v0.1.7)
 - **Line-of-sight (LOS) convention.** The LOS depth and LOS velocity are now measured along the axis pointing *away* from the observer (w = −z′ in the projection frame of Fig. 2). The projection frame itself, the viewing angles (polar, azimuth), and the image orientation are unchanged. The particle closest to the observer has LOS distance 0, with distances increasing away from the observer, as described in the paper, and the dust-attenuation step uses this definition to identify the gas in front of each star. LOS velocities are positive for receding material, consistent with `doppler_shift_spectrum`. Outputs generated with earlier versions may differ in resolved dust-attenuation maps and in the sign of the LOS-velocity maps. In our tests the impact on integrated attenuation was small.
 - **New dust-attenuation maps** (FSPS and Bagpipes backends):
